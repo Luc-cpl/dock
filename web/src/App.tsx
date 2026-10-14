@@ -25,6 +25,7 @@ import SettingsRounded from '@mui/icons-material/SettingsRounded'
 import TerminalRounded from '@mui/icons-material/TerminalRounded'
 import { ContainerInfo, RouteInfo, RuntimeStatus } from './types'
 import './style.css'
+import { runningContainers, routeHasRunningTarget } from './visibility'
 
 type Routed = { key: string; route: RouteInfo }
 type Toast = { message: string; severity: 'success' | 'error' | 'info' | 'warning' }
@@ -74,8 +75,9 @@ function App() {
         api<Routed[]>('/api/routes'),
       ])
       setStatus(s)
-      setContainers(c.map(container => ({ ...container, ports: container.ports ?? [], networks: container.networks ?? [] })))
-      setRoutes(r)
+      const running = runningContainers(c).map(container => ({ ...container, ports: container.ports ?? [], networks: container.networks ?? [] }))
+      setContainers(running)
+      setRoutes(r.filter(({ route }) => routeHasRunningTarget(route, running)))
     } catch (error) {
       if (!quiet) setToast({ message: (error as Error).message, severity: 'error' })
     } finally { if (!quiet) setLoading(false) }
@@ -104,6 +106,9 @@ function App() {
     return [...groups.entries()].sort(([a], [b]) => a.localeCompare(b))
   }, [containers])
   const looseContainers = containers.filter(c => !c.project)
+  useEffect(() => {
+    if (selectedProject && !projectGroups.some(([name]) => name === selectedProject)) setSelectedProject(null)
+  }, [projectGroups, selectedProject])
   const filteredRoutes = routes.filter(({ route }) => `${route.hostname || ''} ${route.id} ${route.service || ''} ${route.project || ''} ${route.container || ''} ${route.protocol}`.toLowerCase().includes(query.toLowerCase()))
   const routeGroups = useMemo(() => {
     const groups = new Map<string, Routed[]>()

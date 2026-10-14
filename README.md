@@ -39,6 +39,61 @@ Use `dock daemon start`, `stop`, `status`, or `disable` to manage it. `dock daem
 
 For local testing of a standalone build, run `make link-global`. It rebuilds the frontend and binary, then points the same per-user `dock` command at the workspace binary. This is a local test link, not a package installation or publication. Switch back with `make link-dev`; remove the link with `make unlink-global`. These targets refuse to replace or remove an unrelated file or link.
 
+## Local MCP server
+
+Run `dock mcp` from a local MCP client to access Dock through stdio. Dock uses
+the official Go MCP SDK. Starting or disconnecting this process does not start
+or stop the gateway. It inherits the current user's `DOCKER_HOST`, XDG paths,
+and permissions. stdout carries MCP messages only; administrative command output
+is captured in tool results, and process diagnostics use stderr.
+
+For clients that accept a JSON server configuration, use the absolute path to
+your built Dock executable:
+
+```json
+{
+  "mcpServers": {
+    "dock": {
+      "command": "/absolute/path/to/dock",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Build the executable with `make build`. A client can optionally set
+`DOCKER_HOST=unix:///run/user/1000/podman/podman.sock` in its server environment
+to select a local runtime. Configure the server in your client's settings; Dock
+does not change client configuration automatically.
+
+| Tools | Behavior |
+| --- | --- |
+| `dock_status`, `dock_list_containers`, `dock_list_routes` | Read runtime status, running containers, and effective routes. Lists accept an optional `project`. Route results include their stable `key` and configured routes whose destinations are stopped. |
+| `dock_create_route`, `dock_update_route` | Create a dashboard-owned route or update a route by `key`, using a structured `route` with `id`, destination, `protocol`, `port`, and optional hostname/listener/TLS fields. Existing IDs cannot be overwritten by create. |
+| `dock_set_route_enabled`, `dock_delete_route` | Change `enabled` by `key`, or delete a dashboard-owned route. Automatic and manifest routes retain their source-owned destinations and cannot be deleted individually. |
+| `dock_manifest_init`, `dock_manifest_apply`, `dock_manifest_sync`, `dock_manifest_delete` | Perform the corresponding `dock routes` command with a required absolute `path`. Init supports `force`; init/apply/sync accept `project`. Delete removes Dock's ownership set while keeping the file. |
+| `dock_daemon` | Run the systemd user-service `action`: `install`, `uninstall`, `enable`, `disable`, `start`, `stop`, or `status`. |
+| `dock_stop`, `dock_trust` | Run `dock stop` or `dock trust` with their existing effects and OS permission requirements. |
+
+For manifest init/sync without `project`, Dock resolves the Compose project from
+the manifest's parent directory. Supply `project` when that directory does not
+identify exactly one running project. Sync replaces the selected file; init
+requires `force: true` to replace one. Administrative subprocesses do not inherit
+MCP stdin, so interactive privilege prompts must be handled by running the CLI
+in a terminal with the required permissions.
+
+Route changes are saved and synced just like dashboard changes. A failed sync
+returns `saved: true` with a `warning`, so clients can distinguish persisted
+configuration from an applied gateway change. Like CLI apply/delete, syncing
+can recreate Dock's managed Traefik container. Use `dock_daemon` with
+`action: "stop"` to stop a running daemon; `dock_stop` only removes Traefik.
+
+The dashboard shows only running containers and routes with at least one running
+destination. This visibility filter preserves stored routes and overrides; they
+reappear when the destination starts again. MCP route listings retain those
+configurations for administration. Routes with running destinations and networking
+or port errors remain visible for diagnosis.
+
 ## Trusted local HTTPS
 
 Install `mkcert`, then run:

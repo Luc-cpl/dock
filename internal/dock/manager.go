@@ -629,7 +629,7 @@ func (m *Manager) buildDynamicLocked() (map[string]any, []Port, []string, error)
 		if len(usable) == 0 {
 			continue
 		}
-		serviceName := "manual-" + safeName(route.Owner+"-"+route.ID)
+		serviceName := manualServiceName(route.Owner, route.ID)
 		entrypoint := entrypoint(route.Protocol, route.ListenPort)
 		if route.Protocol == "http" {
 			servers := []map[string]string{}
@@ -759,6 +759,18 @@ func dnsLabel(s string) string {
 		v = v[:63]
 	}
 	return v
+}
+
+func manualServiceName(owner, id string) string {
+	idPart := safeName(id)
+	ownerPart := safeName(owner)
+	if limit := 45 - len(idPart) - 1; len(ownerPart) > limit {
+		ownerPart = strings.Trim(ownerPart[:max(limit, 0)], "-")
+	}
+	if ownerPart == "" {
+		return "manual-" + idPart
+	}
+	return "manual-" + ownerPart + "-" + idPart
 }
 
 func safeName(s string) string {

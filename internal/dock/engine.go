@@ -106,6 +106,9 @@ type listContainer struct {
 }
 
 type containerInspect struct {
+	State struct {
+		Status string `json:"Status"`
+	} `json:"State"`
 	Config struct {
 		Labels       map[string]string `json:"Labels"`
 		ExposedPorts map[string]any    `json:"ExposedPorts"`
@@ -146,6 +149,9 @@ func (e *Engine) Discover(ctx context.Context) ([]Container, error) {
 	}
 	out := make([]Container, 0, len(listed))
 	for _, item := range listed {
+		if item.State != "running" {
+			continue
+		}
 		c := Container{ID: item.ID, Image: item.Image, State: item.State, Labels: item.Labels}
 		if len(item.Names) != 0 {
 			c.Name = strings.TrimPrefix(item.Names[0], "/")
@@ -166,6 +172,9 @@ func (e *Engine) Discover(ctx context.Context) ([]Container, error) {
 		if err := e.jsonRequest(ctx, http.MethodGet, "/containers/"+c.ID+"/json", &detail); err != nil {
 			c.DiscoverErr = err.Error()
 			out = append(out, c)
+			continue
+		}
+		if detail.State.Status != "" && detail.State.Status != "running" {
 			continue
 		}
 		if len(c.Labels) == 0 {

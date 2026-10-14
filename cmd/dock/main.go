@@ -30,6 +30,18 @@ func run(args []string) error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	if args[0] == "mcp" {
+		if len(args) != 1 {
+			return errors.New("use dock mcp (stdio transport)")
+		}
+		executable, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		signalCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return dock.ServeMCP(signalCtx, executable)
+	}
 	if args[0] == "daemon" {
 		executable, err := os.Executable()
 		if err != nil {
@@ -102,6 +114,7 @@ func usage() {
 
 Usage:
   dock serve
+  dock mcp
   dock daemon install|uninstall|enable|disable|start|stop|status
   dock status
   dock trust

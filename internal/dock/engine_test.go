@@ -171,3 +171,35 @@ func TestDiscoverDeclaredPortsAcrossImageTypes(t *testing.T) {
 		})
 	}
 }
+
+func TestDiscoverFiltersNonRunningAndStoppedDuringInspect(t *testing.T) {
+	inspectCalls := 0
+	e := &Engine{Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		if r.URL.Path == "/containers/json" {
+			if r.URL.Query().Get("all") != "false" {
+				t.Error("expected running-only runtime request")
+			}
+			fmt.Fprint(w, `[{"Id":"running","State":"running"},{"Id":"stopped","State":"exited"},{"Id":"paused","State":"paused"},{"Id":"created","State":"created"},{"Id":"race","State":"running"}]`)
+		} else {
+			inspectCalls++
+			if strings.Contains(r.URL.Path, "race") {
+				fmt.Fprint(w, `{"State":{"Status":"exited"}}`)
+			} else {
+				fmt.Fprint(w, `{"State":{"Status":"running"},"NetworkSettings":{"Networks":{"example":{"IPAddress":"172.18.0.2"}}}}`)
+			}
+		}
+		return w.Result(), nil
+	})}}
+	containers, err := e.Discover(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(containers) != 1 || containers[0].ID != "running" || inspectCalls != 2 {
+		t.Fatalf("containers=%v inspectCalls=%d", containers, inspectCalls)
+	}
+	m := &Manager{containers: containers, state: State{Routes: map[string]Route{}}}
+	if m.Status()["containerCount"] != 1 || len(m.Containers()) != 1 {
+		t.Fatal("inventory counts include stopped containers")
+	}
+}
