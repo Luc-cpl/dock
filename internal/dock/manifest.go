@@ -76,6 +76,7 @@ func (m Manifest) expandRoutes(project string) ([]Route, error) {
 				ID: "route-" + certID(identity), Project: project, Service: service,
 				Hostname: hostname, Protocol: protocol, Port: containerPort,
 				ListenPort: hostPort, Disabled: spec.Disabled,
+				ImplicitTCP: protocol == "tcp" && !strings.Contains(spec.Port, ":"),
 			})
 		}
 	}
@@ -123,7 +124,11 @@ func StarterManifest(routes []Route) Manifest {
 			}
 		}
 		port := fmt.Sprintf("%d:%d", route.ListenPort, route.Port)
-		if route.ListenPort == defaultPort {
+		preferred := route.requestedTCP
+		if preferred == 0 {
+			preferred = route.ListenPort
+		}
+		if route.ListenPort == defaultPort || protocol == "tcp" && !fixedTCP(route) && preferred == route.Port {
 			port = strconv.Itoa(route.Port)
 		}
 		hostname := ""
@@ -162,4 +167,29 @@ func EncodeManifest(manifest Manifest) ([]byte, error) {
 		"# hostname is relative to the Compose project; .localhost names are absolute.\n" +
 		"# disabled: true disables the route and hides it from the dashboard.\n"
 	return append([]byte(header), data...), nil
+}
+
+// Version 1 snapshots flattened "5432" and "5432:5432" to the same numbers.
+// Recover flexibility only where the source still matches the saved destination.
+func recoverManifestPortIntent(state *State) {
+	files := map[string][]Route{}
+	for key, r := range state.Routes {
+		if r.Protocol != "tcp" || !fixedTCP(r) {
+			continue
+		}
+		routes, read := files[r.Owner]
+		if !read {
+			if manifest, _, err := ReadManifest(r.Owner); err == nil {
+				routes, _ = manifest.expandRoutes(r.Project)
+			}
+			files[r.Owner] = routes
+		}
+		for _, spec := range routes {
+			if spec.ID == r.ID && spec.Port == r.Port && spec.Service == r.Service && spec.Container == r.Container && (spec.ImplicitTCP && spec.ListenPort == r.ListenPort || spec.ListenPort == 0 && r.ListenPort == r.Port) {
+				r.ImplicitTCP = true
+				state.Routes[key] = r
+				break
+			}
+		}
+	}
 }

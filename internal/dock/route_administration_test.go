@@ -86,8 +86,8 @@ func TestSourceRouteEditsPreserveDestinationAndPublishHTTPS(t *testing.T) {
 			if err := m.ApplyManifest(path, "example", decoded); err != nil {
 				t.Fatal(err)
 			}
-			if got := m.Routes(); len(got) != 1 || got[0].Owner != path {
-				t.Fatalf("applying an export duplicated its source routes: %#v", got)
+			if got := m.Routes(); len(got) != 1 || got[0].Owner != path || got[0].Enabled || !got[0].Disabled {
+				t.Fatalf("applying the export did not retain exactly one disabled route owned by the manifest: %#v", got)
 			}
 			other := &Manager{dataDir: t.TempDir(), state: State{Version: 1, Routes: map[string]Route{}}}
 			if err := other.ApplyManifest(path, "example", decoded); err != nil {
@@ -95,6 +95,13 @@ func TestSourceRouteEditsPreserveDestinationAndPublishHTTPS(t *testing.T) {
 			}
 			if got := other.Routes(); len(got) != 1 || got[0].Enabled || got[0].Hostname != changed.Hostname || got[0].ListenPort != 443 || got[0].Port != 80 {
 				t.Fatalf("export lost edited/disabled configuration: %#v", got)
+			}
+			exportedAgain, err := other.ExportRoutes("example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if routes := exportedAgain.Services["web"]; len(routes) != 1 || routes[0] != exported.Services["web"][0] {
+				t.Fatalf("export changed the saved disabled route: %#v", routes)
 			}
 		})
 	}
@@ -113,7 +120,7 @@ func TestExistingSourceRoutesCanCorrectTheirProtocol(t *testing.T) {
 		} {
 			t.Run(source+"/"+correction.name, func(t *testing.T) {
 				containers := []Container{{Name: "example-app-1", Project: "example", Service: "app", State: "running", Address: "172.19.0.2", Ports: []Port{{PrivatePort: correction.port, Protocol: "tcp"}, {PrivatePort: correction.port, Protocol: "udp"}}}}
-				m := &Manager{dataDir: t.TempDir(), state: State{Version: 1, Routes: map[string]Route{}}, containers: containers}
+				m := &Manager{probeTCP: freeTestTCP, dataDir: t.TempDir(), state: State{Version: 1, Routes: map[string]Route{}}, containers: containers}
 				if source == "manifest" {
 					path := filepath.Join(t.TempDir(), "dock.yml")
 					if err := os.WriteFile(path, []byte("version: 1\n"), 0600); err != nil {
@@ -138,7 +145,7 @@ func TestExistingSourceRoutesCanCorrectTheirProtocol(t *testing.T) {
 					t.Fatal(err)
 				}
 				// Reload the persisted state as the daemon does on inventory refresh.
-				reloaded := &Manager{dataDir: m.dataDir, containers: containers}
+				reloaded := &Manager{probeTCP: freeTestTCP, dataDir: m.dataDir, containers: containers}
 				routes := reloaded.Routes()
 				if len(routes) != 1 {
 					t.Fatalf("protocol correction duplicated automatic discovery: %#v", routes)

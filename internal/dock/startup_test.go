@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-func TestServeReportsRuntimeFailureAndCleansUp(t *testing.T) {
+func TestServePreservesExistingGatewayOnStartupFailure(t *testing.T) {
 	stopped, removed := false, false
 	e := &Engine{Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		w := httptest.NewRecorder()
@@ -30,12 +30,12 @@ func TestServeReportsRuntimeFailureAndCleansUp(t *testing.T) {
 		}
 		return w.Result(), nil
 	})}}
-	err := Serve(context.Background(), &Manager{engine: e})
+	err := Serve(context.Background(), &Manager{engine: e, dataDir: t.TempDir()})
 	if err == nil || !strings.Contains(err.Error(), "runtime unavailable") {
 		t.Fatalf("startup failure was hidden: %v", err)
 	}
-	if !stopped || !removed {
-		t.Fatalf("managed container was not cleaned up: stopped=%v removed=%v", stopped, removed)
+	if stopped || removed {
+		t.Fatalf("startup error touched the existing gateway: stopped=%v removed=%v", stopped, removed)
 	}
 }
 

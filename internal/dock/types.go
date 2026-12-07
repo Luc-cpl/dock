@@ -28,27 +28,30 @@ type Container struct {
 	Ports            []Port            `json:"ports"`
 	Labels           map[string]string `json:"labels"`
 	Address          string            `json:"address,omitempty"`
+	PublishedTCP     []int             `json:"-"`
 	HasTraefik       bool              `json:"hasTraefikRules"`
 	DiscoverErr      string            `json:"discoveryError,omitempty"`
 }
 
 type Route struct {
-	ID          string    `json:"id" yaml:"id"`
-	Hostname    string    `json:"hostname,omitempty" yaml:"hostname"`
-	Project     string    `json:"project,omitempty" yaml:"project"`
-	Service     string    `json:"service,omitempty" yaml:"service"`
-	Container   string    `json:"container,omitempty" yaml:"container"`
-	Protocol    string    `json:"protocol" yaml:"protocol"`
-	Port        int       `json:"port" yaml:"port"`
-	ListenPort  int       `json:"listenPort,omitempty" yaml:"listenPort"`
-	TLS         bool      `json:"tls" yaml:"tls"`
-	RedirectTLS bool      `json:"redirectHttps" yaml:"redirectHttps"`
-	Enabled     bool      `json:"enabled" yaml:"enabled"`
-	Disabled    bool      `json:"disabled,omitempty" yaml:"disabled"`
-	Owner       string    `json:"owner,omitempty" yaml:"-"`
-	CreatedAt   time.Time `json:"createdAt" yaml:"-"`
-	Status      string    `json:"status,omitempty" yaml:"-"`
-	Message     string    `json:"message,omitempty" yaml:"-"`
+	ID           string `json:"id" yaml:"id"`
+	Hostname     string `json:"hostname,omitempty" yaml:"hostname"`
+	Project      string `json:"project,omitempty" yaml:"project"`
+	Service      string `json:"service,omitempty" yaml:"service"`
+	Container    string `json:"container,omitempty" yaml:"container"`
+	Protocol     string `json:"protocol" yaml:"protocol"`
+	Port         int    `json:"port" yaml:"port"`
+	ListenPort   int    `json:"listenPort,omitempty" yaml:"listenPort"`
+	requestedTCP int
+	ImplicitTCP  bool      `json:"implicitTcp,omitempty" yaml:"-"`
+	TLS          bool      `json:"tls" yaml:"tls"`
+	RedirectTLS  bool      `json:"redirectHttps" yaml:"redirectHttps"`
+	Enabled      bool      `json:"enabled" yaml:"enabled"`
+	Disabled     bool      `json:"disabled,omitempty" yaml:"disabled"`
+	Owner        string    `json:"owner,omitempty" yaml:"-"`
+	CreatedAt    time.Time `json:"createdAt" yaml:"-"`
+	Status       string    `json:"status,omitempty" yaml:"-"`
+	Message      string    `json:"message,omitempty" yaml:"-"`
 }
 
 type Manifest struct {
@@ -59,9 +62,10 @@ type Manifest struct {
 }
 
 type State struct {
-	Version   int              `json:"version"`
-	Routes    map[string]Route `json:"routes"`
-	Overrides map[string]Route `json:"overrides,omitempty"`
+	Version      int                    `json:"version"`
+	Routes       map[string]Route       `json:"routes"`
+	Overrides    map[string]Route       `json:"overrides,omitempty"`
+	TCPListeners map[string]tcpListener `json:"tcpListeners,omitempty"`
 }
 
 var routeIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
@@ -105,10 +109,11 @@ func (r *Route) Normalize(source string) error {
 	if r.ListenPort < 1 || r.ListenPort > 65535 {
 		return fmt.Errorf("listenPort is required and must be between 1 and 65535 on route %q", r.ID)
 	}
-	if r.ListenPort == 9080 || r.ListenPort == 9180 {
+	flexibleTCP := r.Protocol == "tcp" && (!filepath.IsAbs(source) || r.ImplicitTCP)
+	if !flexibleTCP && (r.ListenPort == 9080 || r.ListenPort == 9180) {
 		return fmt.Errorf("listener port %d is reserved for Dock", r.ListenPort)
 	}
-	if r.ListenPort < 1024 && !(r.Protocol == "http" && (r.ListenPort == 80 || r.ListenPort == 443)) {
+	if !flexibleTCP && r.ListenPort < 1024 && !(r.Protocol == "http" && (r.ListenPort == 80 || r.ListenPort == 443)) {
 		return fmt.Errorf("use a listener port above 1023; only HTTP supports ports 80 and 443")
 	}
 	if r.TLS && r.Protocol != "http" {

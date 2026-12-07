@@ -1,6 +1,8 @@
 package dock
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,7 +30,7 @@ services:
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := &Manager{dataDir: t.TempDir(), state: State{Version: 1, Routes: map[string]Route{}}, containers: []Container{
+	m := &Manager{probeTCP: freeTestTCP, dataDir: t.TempDir(), state: State{Version: 1, Routes: map[string]Route{}}, containers: []Container{
 		{Project: "example", Service: "web.app", WorkingDir: filepath.Dir(path), State: "running", Address: "172.19.0.2", Ports: []Port{{PrivatePort: 80, Protocol: "tcp"}}},
 		{Project: "example", Service: "pgsql", WorkingDir: filepath.Dir(path), State: "running", Address: "172.19.0.3", Ports: []Port{{PrivatePort: 5432, Protocol: "tcp"}}},
 	}}
@@ -162,31 +164,32 @@ func TestExportUsesServiceManifestAndPreservesEditedRoutes(t *testing.T) {
 	if spec := manifest.Services["pgsql"][0]; spec.Protocol != "tcp" || spec.Port != "15432:5432" || !spec.Disabled {
 		t.Fatalf("disabled TCP route changed: %#v", spec)
 	}
-	var decoded Manifest
-	if err := yaml.Unmarshal(data, &decoded); err != nil {
+	path := filepath.Join(t.TempDir(), "dock.yml")
+	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	expanded, err := decoded.expandRoutes("example")
+	decoded, _, err := ReadManifest(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(expanded) != 6 {
-		t.Fatalf("export leaked another project or lost routes: %#v", expanded)
+	reloaded := &Manager{dataDir: t.TempDir(), state: State{Version: 1, Routes: map[string]Route{}}}
+	if err := reloaded.ApplyManifest(path, "example", decoded); err != nil {
+		t.Fatal(err)
 	}
-	for i := range expanded {
-		expanded[i].Hostname = expandManifestHostname(expanded[i].Hostname, expanded[i].Project)
-		if err := expanded[i].Normalize("ui"); err != nil {
-			t.Fatal(err)
-		}
+	imported := reloaded.Routes()
+	if len(imported) != 6 {
+		t.Fatalf("export leaked another project or lost routes: %#v", imported)
+	}
+	for _, route := range imported {
 		matched := false
 		for _, original := range routes {
-			if original.Project == "example" && expanded[i].Hostname == original.Hostname && expanded[i].Service == original.Service && expanded[i].Port == original.Port && expanded[i].ListenPort == original.ListenPort && expanded[i].Protocol == original.Protocol && expanded[i].TLS == original.TLS && expanded[i].Disabled == !original.Enabled {
+			if original.Project == route.Project && route.Hostname == original.Hostname && route.Service == original.Service && route.Port == original.Port && route.ListenPort == original.ListenPort && route.Protocol == original.Protocol && route.TLS == original.TLS && route.Enabled == original.Enabled && route.Disabled == !original.Enabled {
 				matched = true
 				break
 			}
 		}
 		if !matched {
-			t.Fatalf("export changed effective route settings: %#v", expanded[i])
+			t.Fatalf("export changed effective route settings: %#v", route)
 		}
 	}
 }
@@ -247,7 +250,7 @@ func TestManifestRejectsInvalidPortsAndRedirectConflicts(t *testing.T) {
 	}
 }
 
-func TestConfiguredDisabledRouteStaysVisibleAndUnmappedAfterReload(t *testing.T) {
+func TestManifestDisabledRouteSurvivesReloadWithoutDashboardEntryOrMapping(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "dock.yml")
 	if err := os.WriteFile(path, []byte("version: 1\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -260,7 +263,7 @@ func TestConfiguredDisabledRouteStaysVisibleAndUnmappedAfterReload(t *testing.T)
 		State: "running", Address: "172.19.0.2", Ports: []Port{{PrivatePort: 1025, Protocol: "tcp"}},
 	}}
 	dir := t.TempDir()
-	m := &Manager{dataDir: dir, state: State{Version: 1, Routes: map[string]Route{}}, containers: containers}
+	m := &Manager{probeTCP: freeTestTCP, dataDir: dir, state: State{Version: 1, Routes: map[string]Route{}}, containers: containers}
 	if err := m.ApplyManifest(path, "", manifest); err != nil {
 		t.Fatal(err)
 	}
@@ -272,12 +275,19 @@ func TestConfiguredDisabledRouteStaysVisibleAndUnmappedAfterReload(t *testing.T)
 		t.Fatal(err)
 	}
 	// A second manager represents the daemon reloading the CLI's persisted state.
-	reloaded := &Manager{dataDir: dir, state: State{Version: 1, Routes: map[string]Route{}}, containers: containers}
-	if got := reloaded.Routes(); len(got) != 1 || got[0].Enabled || got[0].Status != "disabled" {
-		t.Fatalf("configured disabled route must remain visible without automatic rediscovery: %#v", got)
+	reloaded := &Manager{probeTCP: freeTestTCP, dataDir: dir, state: State{Version: 1, Routes: map[string]Route{}}, containers: containers}
+	if got := reloaded.Routes(); len(got) != 1 || got[0].Owner != path || got[0].Enabled || !got[0].Disabled || got[0].Status != "disabled" {
+		t.Fatalf("route list lost the manifest-disabled route or rediscovered its destination: %#v", got)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/api/routes", nil)
+	response := httptest.NewRecorder()
+	api := &API{Manager: reloaded}
+	api.routes(response, request)
+	if response.Code != http.StatusOK || strings.TrimSpace(response.Body.String()) != "[]" {
+		t.Fatalf("manifest-disabled route leaked into the dashboard: %d %s", response.Code, response.Body)
 	}
 	if reloaded.Status()["routeCount"] != 0 || manifest.RouteCount() != 0 {
-		t.Fatal("configured disabled route was counted as a visible/applied route")
+		t.Fatal("manifest-disabled route was counted as active")
 	}
 	config, ports, _, err := reloaded.buildDynamicLocked()
 	if err != nil {
@@ -292,7 +302,7 @@ func TestConfiguredDisabledRouteStaysVisibleAndUnmappedAfterReload(t *testing.T)
 		}
 	}
 	if got := reloaded.Routes(); len(got) != 1 || !got[0].Enabled {
-		t.Fatalf("dashboard could not enable the route: %#v", got)
+		t.Fatalf("administrative controls could not enable the route: %#v", got)
 	}
 	manifest.Services["mailpit"][0].Disabled = false
 	if err := reloaded.ApplyManifest(path, "", manifest); err != nil {
@@ -301,13 +311,15 @@ func TestConfiguredDisabledRouteStaysVisibleAndUnmappedAfterReload(t *testing.T)
 	if got := reloaded.Routes(); len(got) != 1 || !got[0].Enabled {
 		t.Fatalf("reenabled configuration did not restore the route: %#v", got)
 	}
-	// Disabled routes stay visible regardless of where they were configured.
+	// A route disabled from the dashboard remains available there for re-enabling.
 	for key := range reloaded.state.Routes {
 		if err := reloaded.SetEnabled(key, false); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got := reloaded.Routes(); len(got) == 0 {
-		t.Fatal("dashboard-disabled route unexpectedly disappeared")
+	response = httptest.NewRecorder()
+	api.routes(response, request)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"status":"disabled"`) {
+		t.Fatalf("dashboard-disabled route disappeared from the dashboard: %d %s", response.Code, response.Body)
 	}
 }

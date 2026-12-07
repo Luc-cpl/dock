@@ -92,6 +92,9 @@ func run(args []string) error {
 			routesUsage()
 			return nil
 		case "list":
+			if err := m.RefreshInventory(ctx); err != nil {
+				fmt.Fprintf(os.Stderr, "runtime: %s\n", err)
+			}
 			return listRoutes(m)
 		case "apply":
 			return applyRoutes(ctx, m, args[2:])
@@ -299,7 +302,11 @@ func listRoutes(m *dock.Manager) error {
 		if r.Protocol == "http" && r.ListenPort == (80) {
 			port = fmt.Sprintf("%d", r.Port)
 		}
-		fmt.Printf("%-24s %-38s %-10s %-8s %-9s %s\n", r.ID, host, dst, r.Protocol, port, r.Status)
+		status := r.Status
+		if status == "conflict" {
+			status += " - " + r.Message
+		}
+		fmt.Printf("%-24s %-38s %-10s %-8s %-9s %s\n", r.ID, host, dst, r.Protocol, port, status)
 	}
 	return nil
 }
@@ -325,7 +332,7 @@ func applyRoutes(ctx context.Context, m *dock.Manager, args []string) error {
 	needsInventory := len(manifest.Services) > 0
 	for _, r := range manifest.Routes {
 		hostname := strings.ToLower(strings.TrimSpace(r.Hostname))
-		if r.Service == "" && r.Container == "" {
+		if strings.EqualFold(r.Protocol, "tcp") || r.Service == "" && r.Container == "" {
 			needsInventory = true
 		}
 		if r.Project == "" && (r.Service != "" || (hostname != "" && !strings.HasSuffix(hostname, ".localhost"))) {
@@ -353,12 +360,9 @@ func applyRoutes(ctx context.Context, m *dock.Manager, args []string) error {
 			return fmt.Errorf("no running Compose project declares working_dir=%s; set project in the YAML or use --project", filepath.Dir(path))
 		}
 	}
-	if err := m.ApplyManifest(path, *project, manifest); err != nil {
-		return err
-	}
 	c, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	if err := m.Sync(c); err != nil {
+	if err := m.ApplyManifestAndSync(c, path, *project, manifest); err != nil {
 		return err
 	}
 	fmt.Printf("Applied %d routes from %s\n", manifest.RouteCount(), path)

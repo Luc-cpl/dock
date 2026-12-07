@@ -11,6 +11,11 @@ func TestManifestApplyIsIdempotentAndIsolatedByFile(t *testing.T) {
 	m := &Manager{dataDir: t.TempDir(), state: State{Version: 1, Routes: map[string]Route{}}}
 	first := filepath.Join(t.TempDir(), "dock.yml")
 	second := filepath.Join(t.TempDir(), "dock.yml")
+	for _, path := range []string{first, second} {
+		if err := os.WriteFile(path, []byte("version: 1\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	a := Manifest{Version: 1, Routes: []Route{{ID: "one", Hostname: "app.alpha.localhost", Project: "alpha", Service: "web", Port: 8080}}}
 	b := Manifest{Version: 1, Routes: []Route{{ID: "one", Hostname: "api.beta.localhost", Project: "beta", Service: "api", Port: 9000}}}
 	if err := m.ApplyManifest(first, "", a); err != nil {
@@ -182,7 +187,7 @@ func TestRouteValidationRequiresExplicitTCPListenerAndSafeLocalHostname(t *testi
 	}
 }
 
-func TestManifestRouteUsesDiscoveredContainerPort(t *testing.T) {
+func TestManifestRouteUsesExplicitContainerPort(t *testing.T) {
 	m := &Manager{dataDir: t.TempDir(), state: State{Version: 1, Routes: map[string]Route{}}, containers: []Container{{
 		Name: "example-storage-1", Project: "example", Service: "storage", State: "running",
 		Address: "172.19.0.2", Networks: []string{"example_default"}, Ports: []Port{{PrivatePort: 9000, Protocol: "tcp"}, {PrivatePort: 9001, Protocol: "tcp"}},
@@ -190,7 +195,8 @@ func TestManifestRouteUsesDiscoveredContainerPort(t *testing.T) {
 	manifest := Manifest{Version: 1, Services: map[string][]ServiceRoute{
 		"storage": {{Hostname: "storage", Protocol: "http", Port: "9001:9001"}},
 	}}
-	if err := m.ApplyManifest(filepath.Join(t.TempDir(), "dock.yml"), "example", manifest); err != nil {
+	path := filepath.Join(t.TempDir(), "dock.yml")
+	if err := m.ApplyManifest(path, "example", manifest); err != nil {
 		t.Fatal(err)
 	}
 	var manual Route
@@ -221,11 +227,20 @@ func TestManifestRouteUsesDiscoveredContainerPort(t *testing.T) {
 	if !published || len(networks) != 1 || networks[0] != "example_default" {
 		t.Fatalf("manual route listener or network is missing: %#v, %#v", ports, networks)
 	}
-	// Configuration selects a destination; it does not invent listening ports.
-	manual.Port = 9002
-	_, usable, found = m.resolve(manual, m.containers)
-	if !found || len(usable) != 0 {
-		t.Fatal("configured route incorrectly accepted an undiscovered port")
+	manifest.Services["storage"][0].Port = "9001:9002"
+	if err := m.ApplyManifest(path, "example", manifest); err != nil {
+		t.Fatal(err)
+	}
+	config, _, _, err = m.buildDynamicLocked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err = json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !contains(string(data), "http://172.19.0.2:9002") || contains(string(data), "http://172.19.0.2:9001") {
+		t.Fatalf("proxy config did not switch to the explicit, unadvertised destination: %s", data)
 	}
 }
 

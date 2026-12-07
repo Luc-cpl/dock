@@ -108,6 +108,10 @@ func (a *API) routes(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		items := []map[string]any{}
 		for _, route := range a.Manager.Routes() {
+			// Keep routes disabled from the dashboard visible for re-enabling.
+			if route.Disabled {
+				continue
+			}
 			items = append(items, map[string]any{"key": routeKey(route.Owner, route.ID), "route": route})
 		}
 		writeJSON(w, 200, items)
@@ -202,12 +206,8 @@ func (a *API) manifest(w http.ResponseWriter, r *http.Request) {
 		errorJSON(w, 400, errors.New("manifest path is required"))
 		return
 	}
-	if err := a.Manager.ApplyManifest(payload.Path, payload.Project, payload.Manifest); err != nil {
+	if err := a.Manager.ApplyManifestAndSync(r.Context(), payload.Path, payload.Project, payload.Manifest); err != nil {
 		errorJSON(w, 400, err)
-		return
-	}
-	if err := a.Manager.Sync(r.Context()); err != nil {
-		writeJSON(w, 200, map[string]any{"applied": payload.Manifest.RouteCount(), "warning": err.Error()})
 		return
 	}
 	writeJSON(w, 200, map[string]any{"applied": payload.Manifest.RouteCount()})
@@ -243,15 +243,16 @@ func ReadManifest(path string) (Manifest, string, error) {
 
 func Serve(ctx context.Context, m *Manager) error {
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := m.Start(ctx); err != nil {
+		return err
+	}
 	defer func() {
 		cancel()
 		stopCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		_ = m.Stop(stopCtx)
 	}()
-	if err := m.Start(ctx); err != nil {
-		return err
-	}
 	server := &http.Server{Addr: ":9080", Handler: (&API{Manager: m}).Handler(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
 	listener, err := net.Listen("tcp", server.Addr)
 	if err != nil {

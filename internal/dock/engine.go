@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -17,6 +19,9 @@ import (
 	"strings"
 	"time"
 )
+
+const gatewayTitle = "Dock managed Traefik"
+const titleLabel = "org.opencontainers.image.title"
 
 type Engine struct {
 	Socket string
@@ -49,6 +54,13 @@ func NewEngine() (*Engine, error) {
 	return &Engine{Socket: socket, Client: &http.Client{Transport: tr}}, nil
 }
 
+type runtimeError struct {
+	status int
+	detail string
+}
+
+func (e *runtimeError) Error() string { return e.detail }
+
 func (e *Engine) request(ctx context.Context, method, path string, body any) (*http.Response, error) {
 	var reader io.Reader
 	if body != nil {
@@ -79,7 +91,7 @@ func (e *Engine) request(ctx context.Context, method, path string, body any) (*h
 		if msg.Message == "" {
 			msg.Message = strings.TrimSpace(string(b))
 		}
-		return nil, fmt.Errorf("runtime API %s %s: %s (HTTP %d)", method, path, msg.Message, resp.StatusCode)
+		return nil, &runtimeError{resp.StatusCode, fmt.Sprintf("runtime API %s %s: %s (HTTP %d)", method, path, msg.Message, resp.StatusCode)}
 	}
 	return resp, nil
 }
@@ -101,6 +113,8 @@ type listContainer struct {
 	Labels map[string]string `json:"Labels"`
 	Ports  []struct {
 		Private int    `json:"PrivatePort"`
+		Public  int    `json:"PublicPort"`
+		IP      string `json:"IP"`
 		Type    string `json:"Type"`
 	} `json:"Ports"`
 }
@@ -114,6 +128,7 @@ type containerInspect struct {
 		ExposedPorts map[string]any    `json:"ExposedPorts"`
 	} `json:"Config"`
 	NetworkSettings struct {
+		Ports    map[string][]PortBinding `json:"Ports"`
 		Networks map[string]struct {
 			IPAddress string `json:"IPAddress"`
 			NetworkID string `json:"NetworkID"`
@@ -164,6 +179,9 @@ func (e *Engine) Discover(ctx context.Context) ([]Container, error) {
 			if proto != "tcp" && proto != "udp" {
 				proto = "tcp"
 			}
+			if proto == "tcp" && p.Public > 0 && coversDockAddress(p.IP) {
+				c.PublishedTCP = append(c.PublishedTCP, p.Public)
+			}
 			if p.Private > 0 {
 				c.Ports = append(c.Ports, Port{PrivatePort: p.Private, Protocol: proto})
 			}
@@ -188,6 +206,17 @@ func (e *Engine) Discover(ctx context.Context) ([]Container, error) {
 		}
 		if c.WorkingDir == "" {
 			c.WorkingDir = c.Labels["com.docker.compose.project.working_dir"]
+		}
+		for spec, bindings := range detail.NetworkSettings.Ports {
+			if !strings.HasSuffix(spec, "/tcp") {
+				continue
+			}
+			for _, binding := range bindings {
+				port, err := strconv.Atoi(binding.HostPort)
+				if err == nil && port > 0 && coversDockAddress(binding.HostIP) {
+					c.PublishedTCP = append(c.PublishedTCP, port)
+				}
+			}
 		}
 		c.NetworkAddresses = map[string]string{}
 		for name, n := range detail.NetworkSettings.Networks {
@@ -225,6 +254,10 @@ func (e *Engine) Discover(ctx context.Context) ([]Container, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
+}
+
+func coversDockAddress(ip string) bool {
+	return ip == "" || ip == "0.0.0.0" || ip == "127.0.0.1"
 }
 
 func uniqueSorted(in []string) []string {
@@ -308,24 +341,26 @@ func (e *Engine) ensureTraefik(ctx context.Context, dataDir string, ports []Port
 	signaturePath := filepath.Join(dataDir, "traefik-signature.json")
 	previousSignature, _ := os.ReadFile(signaturePath)
 	var old struct {
-		ID string `json:"Id"`
+		Config struct {
+			Labels map[string]string `json:"Labels"`
+		} `json:"Config"`
+		ID    string `json:"Id"`
+		State struct {
+			Running bool `json:"Running"`
+		} `json:"State"`
 	}
-	if err := e.jsonRequest(ctx, http.MethodGet, "/containers/"+name+"/json", &old); err == nil {
-		var state struct {
-			State struct {
-				Running bool `json:"Running"`
-			} `json:"State"`
+	if err := e.jsonRequest(ctx, http.MethodGet, "/containers/"+name+"/json", &old); err != nil {
+		var apiErr *runtimeError
+		if !errors.As(err, &apiErr) || apiErr.status != http.StatusNotFound {
+			return err
 		}
-		if err := e.jsonRequest(ctx, http.MethodGet, "/containers/"+name+"/json", &state); err == nil && state.State.Running && string(previousSignature) == signature {
-			return e.connectNetworks(ctx, old.ID, networks)
-		}
+	} else if old.Config.Labels[titleLabel] != gatewayTitle {
+		return errors.New("container dock-traefik is not owned by Dock")
+	} else if old.ID == "" {
+		return errors.New("runtime returned an empty Traefik container ID")
 	}
-	// Remove the previous managed instance so new listeners can be applied deterministically.
-	if r, err := e.request(ctx, http.MethodPost, "/containers/"+name+"/stop?t=5", nil); err == nil {
-		r.Body.Close()
-	}
-	if r, err := e.request(ctx, http.MethodDelete, "/containers/"+name+"?force=true&v=true", nil); err == nil {
-		r.Body.Close()
+	if old.State.Running && string(previousSignature) == signature {
+		return e.connectNetworks(ctx, old.ID, networks)
 	}
 	if err := e.pullImage(ctx, "traefik", "v3.7.13"); err != nil {
 		return err
@@ -375,13 +410,17 @@ func (e *Engine) ensureTraefik(ctx context.Context, dataDir string, ports []Port
 			bindings[key] = []PortBinding{{HostIP: "127.0.0.1", HostPort: strconv.Itoa(p.PrivatePort)}}
 		}
 	}
-	labels := map[string]string{"traefik.enable": "false", "org.opencontainers.image.title": "Dock managed Traefik"}
+	labels := map[string]string{"traefik.enable": "false", titleLabel: gatewayTitle}
 	body := map[string]any{
 		"Image": "traefik:v3.7.13", "Cmd": cmd, "Labels": labels, "ExposedPorts": exposed,
 		"HostConfig": hostConfig{Binds: []string{e.Socket + ":/var/run/docker.sock:ro,Z", filepath.Join(dataDir, "dynamic") + ":/etc/traefik/dynamic:ro,Z", filepath.Join(dataDir, "certs") + ":/etc/traefik/certs:ro,Z"}, ExtraHosts: []string{"host.docker.internal:host-gateway"}, PortBindings: bindings, RestartPolicy: map[string]any{"Name": "unless-stopped"}, SecurityOpt: []string{"label=disable"}, Sysctls: map[string]string{"net.ipv4.ip_unprivileged_port_start": "80"}},
 	}
 	var created createContainerResponse
-	resp, err := e.request(ctx, http.MethodPost, "/containers/create?name="+name, body)
+	createPath := "/containers/create?name=" + name
+	if old.ID != "" {
+		createPath = "/containers/create"
+	}
+	resp, err := e.request(ctx, http.MethodPost, createPath, body)
 	if err != nil {
 		return err
 	}
@@ -390,16 +429,78 @@ func (e *Engine) ensureTraefik(ctx context.Context, dataDir string, ports []Port
 	if err != nil {
 		return fmt.Errorf("decode Traefik container response: %w", err)
 	}
-	r, err := e.request(ctx, http.MethodPost, "/containers/"+created.ID+"/start", nil)
+	if created.ID == "" {
+		return errors.New("runtime returned an empty replacement container ID")
+	}
+	return e.activateTraefik(ctx, old.ID, old.State.Running, created.ID, networks, signaturePath, signatureBytes)
+}
+
+// Keep the previous container, its networks, and its dynamic configuration until
+// Docker has actually bound the replacement's ports. A bind probe cannot reserve them.
+func (e *Engine) activateTraefik(ctx context.Context, oldID string, running bool, newID string, networks []string, signaturePath string, signature []byte) (err error) {
+	oldPath := "/containers/" + url.PathEscape(oldID)
+	newPath := "/containers/" + url.PathEscape(newID)
+	oldRenamed, oldStopped := false, false
+	defer func() {
+		if err == nil {
+			return
+		}
+		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		cleanup := e.containerAction(recovery, http.MethodDelete, newPath+"?force=true&v=true")
+		if oldRenamed {
+			cleanup = errors.Join(cleanup, e.containerAction(recovery, http.MethodPost, oldPath+"/rename?name=dock-traefik"))
+		}
+		if oldStopped {
+			cleanup = errors.Join(cleanup, e.containerAction(recovery, http.MethodPost, oldPath+"/start"))
+		}
+		if cleanup != nil {
+			err = fmt.Errorf("%v; restore previous gateway: %w", err, cleanup)
+		}
+	}()
+	if oldID != "" {
+		if err = e.containerAction(ctx, http.MethodPost, oldPath+"/rename?name=dock-traefik-previous-"+url.QueryEscape(oldID)); err != nil {
+			return err
+		}
+		oldRenamed = true
+		if err = e.containerAction(ctx, http.MethodPost, newPath+"/rename?name=dock-traefik"); err != nil {
+			return err
+		}
+	}
+	if running {
+		// A timed-out stop request may already have stopped the container.
+		oldStopped = true
+		if err = e.containerAction(ctx, http.MethodPost, oldPath+"/stop?t=5"); err != nil {
+			return err
+		}
+	}
+	if err = e.containerAction(ctx, http.MethodPost, newPath+"/start"); err != nil {
+		return &gatewayStartError{err}
+	}
+	if err = e.connectNetworks(ctx, newID, networks); err != nil {
+		return err
+	}
+	if err = os.WriteFile(signaturePath, signature, 0600); err != nil {
+		return err
+	}
+	if oldID != "" {
+		// The new gateway is committed; a cleanup error must not roll it back.
+		cleanup := e.containerAction(ctx, http.MethodDelete, oldPath+"?v=true")
+		if cleanup != nil {
+			log.Printf("could not remove retired gateway container %s: %v", oldID, cleanup)
+		}
+	}
+	return nil
+}
+
+type gatewayStartError struct{ error }
+
+func (e *Engine) containerAction(ctx context.Context, method, path string) error {
+	r, err := e.request(ctx, method, path, nil)
 	if err != nil {
 		return err
 	}
-	r.Body.Close()
-	connectErr := e.connectNetworks(ctx, created.ID, networks)
-	if err := os.WriteFile(signaturePath, signatureBytes, 0600); err != nil {
-		return err
-	}
-	return connectErr
+	return r.Body.Close()
 }
 
 func (e *Engine) connectNetworks(ctx context.Context, containerID string, networks []string) error {

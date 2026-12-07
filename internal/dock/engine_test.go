@@ -155,7 +155,7 @@ func TestDiscoverDeclaredPortsAcrossImageTypes(t *testing.T) {
 					protocols = append(protocols, "http")
 				}
 				for _, protocol := range protocols {
-					_, usable, found := m.resolve(Route{Project: "example", Service: "service", Port: p.PrivatePort, Protocol: protocol}, containers)
+					_, usable, found := m.resolve(Route{Owner: "auto", Project: "example", Service: "service", Port: p.PrivatePort, Protocol: protocol}, containers)
 					if !found || len(usable) != 1 {
 						t.Fatalf("declared %d/%s rejected", p.PrivatePort, protocol)
 					}
@@ -164,9 +164,9 @@ func TestDiscoverDeclaredPortsAcrossImageTypes(t *testing.T) {
 			if tc.name == "shellless" && len(m.DiscoveredRoutes("example")) != 0 {
 				t.Fatal("unknown protocol should require an explicit route")
 			}
-			_, usable, _ := m.resolve(Route{Project: "example", Service: "service", Port: 19999, Protocol: "tcp"}, containers)
-			if len(usable) != 0 {
-				t.Fatal("undeclared port accepted")
+			_, usable, found := m.resolve(Route{Owner: "auto", Project: "example", Service: "service", Port: 19999, Protocol: "tcp"}, containers)
+			if !found || len(usable) != 0 {
+				t.Fatal("automatic routing must find the container and reject an undeclared port")
 			}
 		})
 	}
